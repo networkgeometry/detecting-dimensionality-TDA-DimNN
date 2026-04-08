@@ -1,69 +1,107 @@
-import os
+from __future__ import annotations
+
 import argparse
-import textwrap
-from tqdm import tqdm
-import subprocess
-import networkx as nx
 import multiprocessing as mp
+import subprocess
+import textwrap
+from pathlib import Path
+
+from tqdm import tqdm
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     description=textwrap.dedent("""    
-    Example:
-
-    > python generate_network_surrogates.py \
-        -i [net.edge]
-        -o [output_folder]
-        -b 1.5,2.5
-        -d 1,2,3,4,5,6,7,8,9,10
-        -n 5
-    """))
-    parser.add_argument('-i', '--input_network', type=str, required=True, help="Path to input edgelist")
-    parser.add_argument('-o', '--output_folder', type=str, required=True, help="Path to output folder")
-    parser.add_argument('-b', '--beta', type=lambda x: [float(y) for y in x.split(',')],
-                        required=True, help="Values of beta")
-    parser.add_argument('-d', '--dim', type=lambda x: [int(y) for y in x.split(',')],
-                        required=True, help="Values of dimension")
-    parser.add_argument('-n', '--ntimes', type=int, required=False, 
-                        default=10, help="Number of realizations")
-    parser.add_argument('-p', '--processes', type=int, required=False, 
-                        default=None, help="Number of parallel processes (defaults to CPU count)")
-    args = parser.parse_args()
-    return args
-
-    
-def generate_synthetic_network(params):
-    folder, input_network_path, beta, dim = params
-    network_name = os.path.basename(input_network_path)
-    path = f'{folder}/randomized_{network_name}'
-
-    command = f'./main -d {dim} -b {beta*dim} -i {input_network_path} -o {path}'
-    
-    process = subprocess.Popen(f"{command}; echo $?", shell=True, stdout=subprocess.PIPE)
-    process.wait()
+SCRIPT_DIR = Path(__file__).resolve().parent
+MAIN_BINARY = SCRIPT_DIR / "main"
 
 
-def main():
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=textwrap.dedent(
+            """
+            Example:
+
+            python generate_network_surrogates_parallel.py \
+                -i [net.edge] \
+                -o [output_folder] \
+                -b 1.5,2.5 \
+                -d 1,2,3,4,5,6,7,8,9,10 \
+                -n 5
+            """
+        ),
+    )
+    parser.add_argument("-i", "--input_network", type=Path, required=True, help="Path to input edgelist.")
+    parser.add_argument("-o", "--output_folder", type=Path, required=True, help="Path to output folder.")
+    parser.add_argument(
+        "-b",
+        "--beta",
+        type=lambda value: [float(item) for item in value.split(",")],
+        required=True,
+        help="Values of beta.",
+    )
+    parser.add_argument(
+        "-d",
+        "--dim",
+        type=lambda value: [int(item) for item in value.split(",")],
+        required=True,
+        help="Values of dimension.",
+    )
+    parser.add_argument("-n", "--ntimes", type=int, default=10, help="Number of realizations.")
+    parser.add_argument(
+        "-p",
+        "--processes",
+        type=int,
+        default=None,
+        help="Number of parallel processes. Defaults to the CPU count.",
+    )
+    return parser.parse_args()
+
+
+def build_binary() -> Path:
+    subprocess.run(["make"], cwd=SCRIPT_DIR, check=True)
+    return MAIN_BINARY
+
+
+def generate_surrogate(params: tuple[Path, Path, Path, float, int]) -> None:
+    binary_path, folder, input_network_path, beta, dimension = params
+    output_path = folder / f"randomized_{input_network_path.name}"
+    subprocess.run(
+        [
+            str(binary_path),
+            "-d",
+            str(dimension),
+            "-b",
+            str(beta * dimension),
+            "-i",
+            str(input_network_path),
+            "-o",
+            str(output_path),
+        ],
+        cwd=SCRIPT_DIR,
+        check=True,
+    )
+
+
+def main() -> None:
     args = parse_args()
-    os.system('make')
-    input_network_path = args.input_network
+    binary_path = build_binary()
 
-    # Prepare parameter combinations
     tasks = []
-    for i in range(args.ntimes):
-        for b in args.beta:
-            for d in args.dim:
-                folder = f'{args.output_folder}/beta_{str(b).replace(".", "_")}/dim{d}/i{i+10}'
-                os.makedirs(folder, exist_ok=True)
-                tasks.append((folder, input_network_path, b, d))
+    for replica_index in range(args.ntimes):
+        for beta in args.beta:
+            for dimension in args.dim:
+                folder = (
+                    args.output_folder
+                    / f"beta_{str(beta).replace('.', '_')}"
+                    / f"dim{dimension}"
+                    / f"i{replica_index + 10}"
+                )
+                folder.mkdir(parents=True, exist_ok=True)
+                tasks.append((binary_path, folder, args.input_network, beta, dimension))
 
-    # Use multiprocessing to parallelize network generation
-    num_processes = args.processes or mp.cpu_count()
-    
-    with mp.Pool(processes=num_processes) as pool:
-        list(tqdm(pool.imap(generate_synthetic_network, tasks), total=len(tasks), desc="Generating Networks"))
+    process_count = args.processes or mp.cpu_count()
+    with mp.Pool(processes=process_count) as pool:
+        list(tqdm(pool.imap(generate_surrogate, tasks), total=len(tasks), desc="Generating networks"))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

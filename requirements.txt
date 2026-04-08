@@ -1,0 +1,11 @@
+gudhi
+keras
+matplotlib
+networkx
+numpy
+pandas
+PyYAML
+scikit-learn
+seaborn
+tensorflow
+tqdm

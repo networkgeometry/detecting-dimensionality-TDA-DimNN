@@ -1,17 +1,56 @@
-import sys
-import os
+from __future__ import annotations
+
+import argparse
+import subprocess
 from pathlib import Path
 
-# betas = '1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9,2.0,2.1,2.2,2.3,2.4,2.5,2.6,2.7,2.8,2.9,3.0,3.2,3.4,3.6'
-# dims = '1,2,3,4,5,6,7,8'
 
-betas = '1.5'
-dims = '1,2,3,4,5'
-num_processes = 32
+DEFAULT_BETAS = "1.5"
+DEFAULT_DIMS = "1,2,3,4,5"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convenience wrapper for generating surrogates for a single real-network edge list."
+    )
+    parser.add_argument("input_edgelist", type=Path, help="Path to the input edge list.")
+    parser.add_argument("--output-folder", type=Path, help="Output directory for the generated surrogates.")
+    parser.add_argument("--betas", type=str, default=DEFAULT_BETAS, help="Comma-separated beta values.")
+    parser.add_argument("--dims", type=str, default=DEFAULT_DIMS, help="Comma-separated dimension values.")
+    parser.add_argument("--ntimes", type=int, default=10, help="Number of realizations.")
+    parser.add_argument("--processes", type=int, default=32, help="Number of worker processes.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    script_dir = Path(__file__).resolve().parent
+    output_folder = (
+        args.output_folder
+        if args.output_folder
+        else args.input_edgelist.parent / "output_email_eu"
+    )
+    subprocess.run(
+        [
+            "python3",
+            str(script_dir / "generate_network_surrogates_parallel.py"),
+            "-i",
+            str(args.input_edgelist),
+            "-o",
+            str(output_folder),
+            "-b",
+            args.betas,
+            "-d",
+            args.dims,
+            "-n",
+            str(args.ntimes),
+            "-p",
+            str(args.processes),
+        ],
+        cwd=script_dir,
+        check=True,
+    )
+
 
 if __name__ == "__main__":
-    input_edgelist = sys.argv[1]
-    p = Path(input_edgelist)
-    output_folder = f'{p.parent}/output_email_eu'
-    command = f'python3 generate_network_surrogates_parallel.py -i {input_edgelist} -o {output_folder} -b {betas} -d {dims} -n 10 -p {num_processes}'
-    os.system(command)
+    main()

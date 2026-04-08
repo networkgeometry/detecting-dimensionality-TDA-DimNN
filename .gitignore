@@ -1,3 +1,41 @@
 zenodo/*
 zenodo.tar.gz
 !zenodo/README.md
+
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Build and packaging artifacts
+.build/
+build/
+dist/
+*.egg-info/
+*.o
+*_compiled
+genSD
+infer_kappas_beta
+prog
+main
+
+# Generated training and inference outputs
+Results_tda/
+models_and_outputs/
+models_and_outputs_MLP/
+models_and_outputs_regression/
+models_and_outputs_comparison/
+output*/
+*.deg
+*.stats
+*.stats_all
+*.edge_cycles

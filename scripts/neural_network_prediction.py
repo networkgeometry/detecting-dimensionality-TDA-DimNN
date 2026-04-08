@@ -1,87 +1,86 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-import tensorflow as tf
-import keras
-from sklearn.preprocessing import StandardScaler
-import json
 
-def main():
-    # ------------------------------------------------------------------
-    # Load training model
-    # ------------------------------------------------------------------
-    model = keras.models.load_model(
-        "models_and_outputs/adamw_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.keras",
-        # "models_and_outputs/MLP_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.keras",
-        compile=False                 # we only need inference
+from tda_code.pipeline_utils import (
+    DEFAULT_CLASSIFIER_PREFIX,
+    DEFAULT_REAL_NETWORK_FEATURES,
+    load_model_bundle,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run batch dimension prediction from a precomputed feature CSV."
+    )
+    parser.add_argument(
+        "--input-csv",
+        type=Path,
+        default=DEFAULT_REAL_NETWORK_FEATURES,
+        help="Input CSV containing the feature columns expected by the selected model.",
+    )
+    parser.add_argument(
+        "--output-csv",
+        type=Path,
+        help="Output CSV path. Defaults to <input>_predictions.csv.",
+    )
+    parser.add_argument(
+        "--model-prefix",
+        type=Path,
+        default=DEFAULT_CLASSIFIER_PREFIX,
+        help="Model bundle prefix without extension.",
+    )
+    parser.add_argument(
+        "--ood-threshold",
+        type=float,
+        default=3.0,
+        help="Absolute z-score threshold used for the simple out-of-distribution flag.",
+    )
+    return parser.parse_args()
+
+
+def default_output_path(input_csv: Path) -> Path:
+    return input_csv.with_name(f"{input_csv.stem}_predictions{input_csv.suffix}")
+
+
+def main() -> None:
+    args = parse_args()
+    input_csv = args.input_csv.resolve()
+    output_csv = args.output_csv.resolve() if args.output_csv else default_output_path(input_csv)
+
+    bundle = load_model_bundle(args.model_prefix)
+    feature_frame = pd.read_csv(input_csv)
+    inputs = feature_frame[bundle.features].to_numpy(dtype=float)
+    scaled_inputs = bundle.scaler.transform(inputs)
+
+    absolute_z_scores = np.abs(scaled_inputs)
+    extreme_feature_counts = (absolute_z_scores > args.ood_threshold).sum(axis=1)
+
+    probabilities = bundle.model.predict(scaled_inputs, verbose=0)
+    predicted_dimensions = probabilities.argmax(axis=1) + 1
+
+    output_frame = feature_frame.copy()
+    output_frame["OOD_flag"] = (extreme_feature_counts > 0).astype(int)
+    output_frame["n_extreme_features"] = extreme_feature_counts
+    output_frame["y_pred"] = predicted_dimensions
+
+    probability_columns = [f"dim{index + 1}_prob" for index in range(probabilities.shape[1])]
+    output_frame = pd.concat(
+        [
+            output_frame.reset_index(drop=True),
+            pd.DataFrame(probabilities, columns=probability_columns),
+        ],
+        axis=1,
     )
 
-    # ------------------------------------------------------------------
-    # Load scaler
-    # ------------------------------------------------------------------
-    scaler = StandardScaler()
-    with open('models_and_outputs/adamw_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.scaler.json') as f:
-    # with open('models_and_outputs/MLP_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.scaler.json') as f:
-        d = json.load(f)
-    scaler.mean_ = d['mean']
-    scaler.scale_ = d['scale']
-
-    # ------------------------------------------------------------------
-    # Load feature order
-    # ------------------------------------------------------------------
-    with open('models_and_outputs/adamw_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.features.json') as f:
-    # with open('models_and_outputs/MLP_columns_n_k_k2_kmin_kmax_knn_Ci_TPi.features.json') as f:
-        d = json.load(f)
-
-    FEATURES = d['features']
-
-    # ------------------------------------------------------------------
-    # Load data
-    # ------------------------------------------------------------------
-    # df = pd.read_csv("data_NN/data_for_training_new_04_04_25.csv")
-
-    # gamma = df['gamma']
-    # beta = df['beta']
-    # dim = df['dim']
-
-    # X_train = df[FEATURES].to_numpy(dtype=float)
-    # X_train = scaler.transform(X_train)
-
-    # proba = model.predict(X_train)
-    # y_pred = proba.argmax(axis=1) + 1
-
-    # results = pd.DataFrame({'gamma': gamma, 'beta': beta, 'dim': dim, 'y_pred': y_pred})
-    # results.to_csv("classified_train_data.csv", index=False)
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    output_frame.to_csv(output_csv, index=False)
+    print(f"Wrote predictions to {output_csv}")
 
 
-
-    df = pd.read_csv("real_nets_properties__01_04_25.csv")
-    # df = pd.read_csv("real_nets_properties__14_06_25.csv")
-    # df = pd.read_csv("real_nets_properties__with_temporal_16_06_25.csv")
-    X  = df[FEATURES].to_numpy(dtype=float)
-
-    X = scaler.transform(X)
-    
-    abs_z = np.abs(X)
-    extreme_counts = (abs_z > 3).sum(axis=1)  # number of features with extreme values per sample
-
-    df["OOD_flag"] = (extreme_counts > 0).astype(int)  # 1 = OOD, 0 = in-distribution
-    df["n_extreme_features"] = extreme_counts
-
-    proba = model.predict(X)   # shape (n_samples, n_classes)
-    y_pred = proba.argmax(axis=1) 
-
-    df["y_pred"] = y_pred + 1                  
-    # for i in range(len(df)):
-    #     print(df.iloc[i]['name'], "predicted dimension:", df.iloc[i]['y_pred'])
-    #     print(proba[i])
-    
-    proba_cols = [f"dim{i+1}_prob" for i in range(10)]
-    proba_df = pd.DataFrame(proba, columns=proba_cols)
-
-    df = pd.concat([df.reset_index(drop=True), proba_df.reset_index(drop=True)], axis=1)
-    # print(df.head())
-    df.to_csv("real_nets_properties__01_04_25_predictions.csv", index=False)
-    # df.to_csv("real_nets_properties__14_06_25_predictions.csv", index=False)
-    # df.to_csv("real_nets_properties__with_temporal_16_06_25_predictions.csv", index=False)
-    
-main()
+if __name__ == "__main__":
+    main()

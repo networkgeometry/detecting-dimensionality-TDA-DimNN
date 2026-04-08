@@ -1,160 +1,92 @@
-import os
-import sys
-import networkx as nx
-import tempfile
-import subprocess
-import pandas as pd
+from __future__ import annotations
+
 import argparse
-import glob
+from pathlib import Path
+
+import networkx as nx
+import pandas as pd
 from tqdm import tqdm
-import math
-import numpy as np
 
-sys.path.append("tda_code/")
-
-from topological_functions import *
-from utils import *
-
-res = subprocess.run(f'gfortran -O3 scripts/compute_edgecycles.for -o prog', shell=True)
+from tda_code.pipeline_utils import (
+    CYCLES_SOURCE,
+    DEFAULT_BUILD_DIR,
+    compile_cycles_binary,
+    compute_feature_row_from_graph,
+)
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compute properties for predicting dimension using TDA."
+        description="Compute TDA-based feature tables for a directory of edge lists."
     )
     parser.add_argument(
+        "--edge-dir",
         "--edgepath",
-        type=str,
+        dest="edge_dir",
+        type=Path,
         required=True,
-        help="Path to the edgelists folder."
+        help="Directory containing the input edge lists.",
+    )
+    parser.add_argument(
+        "--pattern",
+        type=str,
+        default="*.edge",
+        help="Glob used to select edge-list files inside the input directory.",
+    )
+    parser.add_argument(
+        "--output-csv",
+        type=Path,
+        help="Output CSV path. Defaults to <edge-dir-name>_properties.csv in the current directory.",
+    )
+    parser.add_argument(
+        "--cycles-source",
+        type=Path,
+        default=CYCLES_SOURCE,
+        help="Path to cycles/compute_edgecycles.for.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=DEFAULT_BUILD_DIR,
+        help="Directory used for the compiled cycle-extraction binary.",
     )
     return parser.parse_args()
 
 
-def compute_density_cycles(g: nx.Graph) -> nx.Graph:
-    # Relabel edgelist, indices should start from 1
-    mapping = dict(zip(g.nodes(), range(1, nx.number_of_nodes(g) + 1)))
-    inverted_mapping = {value: key for key, value in mapping.items()}
-    g_relabeled = nx.relabel_nodes(g, mapping)
-
-    # Write tmp edgelists to file
-    file0, tmp_edgelist = tempfile.mkstemp()
-    nx.write_edgelist(g_relabeled, tmp_edgelist, data=False)
-
-    file1, f_cycles = tempfile.mkstemp()
-    file2, f_stats = tempfile.mkstemp()
-    file3, f_deg = tempfile.mkstemp()
-    [os.close(f) for f in [file0, file1, file2, file3]]
-    
-    subprocess.run(f"./prog {tmp_edgelist} {f_stats} {f_deg} {f_cycles}", shell=True)
-
-    header = ["triangles", "squares", "pentagons",
-              "n_triangles", "n_squares", "n_pentagons"]
-    with open(f_stats, 'r') as f:
-        stats_line = f.readline().strip()
-        stats = [[float(s.strip())] for s in stats_line.split(",")]   
-        df_stats = pd.DataFrame(dict(zip(header, stats)))
-    
-    df_cycles = pd.read_csv(f_cycles, header=None)
-    df_cycles = df_cycles.drop([2, 4, 6], axis=1)
-    df_cycles = df_cycles.rename(columns={0: "source", 1: "target", 3: 't', 5: 's', 7: 'p'})
-
-    edges_t = [(src, tgt, {'weight': wt})
-               for src, tgt, wt in zip(df_cycles["source"], df_cycles["target"], df_cycles["t"])]
-    edges_s = [(src, tgt, {'weight': wt})
-               for src, tgt, wt in zip(df_cycles["source"], df_cycles["target"], df_cycles["s"])]
-    edges_p = [(src, tgt, {'weight': wt})
-               for src, tgt, wt in zip(df_cycles["source"], df_cycles["target"], df_cycles["p"])]
-
-    Gt = nx.Graph()
-    Gt.add_edges_from(edges_t)
-
-    Gs = nx.Graph()
-    Gs.add_edges_from(edges_s)
-
-    Gp = nx.Graph()
-    Gp.add_edges_from(edges_p)
-
-    return Gt, Gs, Gp, df_stats
+def default_output_path(edge_dir: Path) -> Path:
+    return Path.cwd() / f"{edge_dir.resolve().name}_properties.csv"
 
 
-def compute_properties(g):
-    # 1. compute density of cycles
-    gt, gs, gp, stats = compute_density_cycles(g)
-    
-    # 2. compute TDA descriptors
-    gt_solved = solve_graph(gt)
-    gs_solved = solve_graph(gs)
-    gp_solved = solve_graph(gp)
-
-    # Computing the persistence diagrams
-    diagram_gt = compute_extended_persistence_diagram(gt_solved)
-    diagram_gs = compute_extended_persistence_diagram(gs_solved)
-    diagram_gp = compute_extended_persistence_diagram(gp_solved)
-
-    # Cleaning the diagrams
-    diagram_0_gt = clean_diagram_0(diagram_gt)
-    diagram_1_gt = clean_diagram_1(diagram_gt)
-    diagram_0_gs = clean_diagram_0(diagram_gs)
-    diagram_1_gs = clean_diagram_1(diagram_gs)
-    diagram_0_gp = clean_diagram_0(diagram_gp)
-    diagram_1_gp = clean_diagram_1(diagram_gp)
-
-    # Computing the total persistence
-    tp0_gt = total_persistence(diagram_0_gt)
-    tp0_gs = total_persistence(diagram_0_gs)
-    tp0_gp = total_persistence(diagram_0_gp)
-    tp1_gt = total_persistence(diagram_1_gt)
-    tp1_gs = total_persistence(diagram_1_gs)
-    tp1_gp = total_persistence(diagram_1_gp)
-    
-    # 3. create a feature vector
-    Ct, Cs, Cp = stats['triangles'][0], stats['squares'][0], stats['pentagons'][0]
-    num_nodes = gt.number_of_nodes() 
-    degrees = list(dict(gt.degree()).values())
-    avg_degree = sum(degrees) / num_nodes
-
-    # Compute the standard deviation of the degree distribution
-    variance = sum((d - avg_degree) ** 2 for d in degrees) / num_nodes
-    std_dev = math.sqrt(variance)
-    # Coefficient of Variation (CV)
-    CV = std_dev / avg_degree
-
-    # Normalized Second Moment: <k^2>/<k>^2
-    second_moment = sum(d ** 2 for d in degrees) / num_nodes
-    normalized_second_moment = second_moment / (avg_degree ** 2)
-
-    # Min and max degree
-    min_k = np.min(degrees)
-    max_k = np.max(degrees)
-    
-    # Average neighbour degree>
-    avg_knn = np.mean(list(dict(nx.average_neighbor_degree(gt)).values()))
-
-    df = pd.DataFrame({"num_nodes" : [num_nodes], "avg_degree" : [avg_degree], "CV": [CV], "normalized_second_moment": [normalized_second_moment], 
-                       'min_k': [min_k], 'max_k': [max_k], 'avg_knn': [avg_knn],
-                    "Ct" : [Ct], "Cs" : [Cs], "Cp" : [Cp], "tp0_t" : [tp0_gt], "tp0_s" : [tp0_gs], "tp0_p" : [tp0_gp],
-                    "tp1_t" : [tp1_gt], "tp1_s" : [tp1_gs], "tp1_p" : [tp1_gp]})
-    return df
-
-
-if __name__ == '__main__':    
+def main() -> None:
     args = parse_args()
-    dfs = []
+    edge_dir = args.edge_dir.resolve()
+    output_csv = args.output_csv.resolve() if args.output_csv else default_output_path(edge_dir)
 
-    file_list = glob.glob(f"{args.edgepath}/*")
-    sorted_files = []
-    for file in tqdm(file_list, desc="Sorting networks by size"):
-        g = nx.read_edgelist(file)
-        sorted_files.append((file, g.number_of_nodes(), g))
-    
-    sorted_files.sort(key=lambda x: x[1])
-    
-    for file, size, g in tqdm(sorted_files, desc="Processing networks"):
-        df = compute_properties(g)
-        df['name'] = os.path.basename(file)
-        dfs.append(df)
+    edge_files = sorted(path for path in edge_dir.glob(args.pattern) if path.is_file())
+    if not edge_files:
+        raise FileNotFoundError(
+            f"No files matched pattern {args.pattern!r} inside {edge_dir}"
+        )
 
-    all_df = pd.concat(dfs)
-    all_df.to_csv(f"real_nets_properties_{os.path.dirname(args.edgepath)}_with_temporal_16_06_25.csv", index=False)
-    
+    cycles_binary = compile_cycles_binary(args.cycles_source, args.build_dir)
+
+    graphs_by_size: list[tuple[Path, int, nx.Graph]] = []
+    for edge_file in tqdm(edge_files, desc="Indexing edge lists"):
+        graph = nx.read_edgelist(edge_file)
+        graphs_by_size.append((edge_file, graph.number_of_nodes(), graph))
+
+    graphs_by_size.sort(key=lambda item: item[1])
+
+    rows = []
+    for edge_file, _, graph in tqdm(graphs_by_size, desc="Computing TDA features"):
+        row = compute_feature_row_from_graph(graph, cycles_binary=cycles_binary)
+        row["name"] = edge_file.name
+        rows.append(row)
+
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(output_csv, index=False)
+    print(f"Wrote {len(rows)} rows to {output_csv}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,236 +1,161 @@
-"""
-Trains a *plain* MLP (no skip connections) 5× for every feature subset.
-Keeps only the best run per subset, saved in both .keras (with metadata)
-  and .h5 formats.
-Writes a CSV with per-run metrics (accuracy, time, epochs, feature set).
-NO PSEUDO-ACCURACY IN THIS FILE
-"""
+from __future__ import annotations
 
-import os, time, json, pathlib, random, argparse
+import argparse
+import json
+import time
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-import tensorflow as tf
-from tensorflow import keras
-from sklearn.preprocessing import StandardScaler
 from keras.callbacks import EarlyStopping
+from sklearn.preprocessing import StandardScaler
+from tensorflow import keras
 
-# ---------------------------------------------------------------------------
-# GPU visibility
-# ---------------------------------------------------------------------------
-gpus = tf.config.list_physical_devices("GPU")
-if gpus:
-    try:
-        # expose only GPU-0 (or change indices as you wish)
-        tf.config.set_visible_devices([gpus[7]], "GPU")
-        for gpu in tf.config.list_physical_devices("GPU"):
-            tf.config.experimental.set_memory_growth(gpu, True)
-        logical = tf.config.list_logical_devices("GPU")
-        print(f"{len(gpus)} physical GPUs, {len(logical)} logical visible.")
-    except RuntimeError as e:
-        print("GPU config error:", e)
+from dimnn.config import (
+    DEFAULT_TRAINING_DATA,
+    FEATURE_SETS,
+    HIDDEN_LAYER_SIZES,
+    SET_NAMES,
+    configure_gpu,
+    set_global_seed,
+)
+from dimnn.residual_network import build_plain_mlp
 
-# ---------------------------------------------------------------------------
-# SEEDS
-# ---------------------------------------------------------------------------
-def set_global_seed(seed: int = 0) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    tf.keras.utils.set_random_seed(seed)
-    # Setting the seeds is not enough for full determinism
-    # But usually full determinism is not needed
-    # Specially if we are running the experiment 4 times and reporting mean +- std
-    # Forcing determinism makes the experiment 1.5 - 3 times slower
-    # tf.config.experimental.enable_op_determinism()
 
-# ---------------------------------------------------------------------------
-# Plain-MLP builder 
-# ---------------------------------------------------------------------------
-def build_plain_mlp(
-    input_dim: int,
-    hidden_layer_sizes,
-    output_dim: int,
-    dropout_rate: float = 0.0,
-    activation: str = "relu",
-    final_activation: str = "softmax",
-) -> keras.Model:
-    """
-    Parameters
-    ----------
-    input_dim : int
-        Number of input features.
-    hidden_layer_sizes : list[int]
-        Width of each hidden Dense layer.
-    output_dim : int
-        Number of classes (units in the output Dense layer).
-    dropout_rate : float
-        Dropout applied *after* each Dense layer (0.0 = off).
-    """
-    x_in = keras.Input(shape=(input_dim,), name="features")
-    x = x_in
-    for i, width in enumerate(hidden_layer_sizes):
-        x = keras.layers.Dense(width, activation=activation, name=f"dense_{i}")(x)
-        if dropout_rate > 0.0:
-            x = keras.layers.Dropout(dropout_rate, name=f"drop_{i}")(x)
-    out = keras.layers.Dense(output_dim, activation=final_activation, name="logits")(x)
-    return keras.Model(x_in, out, name="plain_mlp")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train regression MLPs over all published feature subsets."
+    )
+    parser.add_argument("--data", type=Path, default=DEFAULT_TRAINING_DATA, help="Training CSV path.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("models_and_outputs_regression"),
+        help="Directory where models and summary CSVs will be written.",
+    )
+    parser.add_argument("--runs", type=int, default=5, help="Independent runs per feature subset.")
+    parser.add_argument("--epochs", type=int, default=200, help="Maximum training epochs per run.")
+    parser.add_argument("--batch-size", type=int, default=64, help="Training batch size.")
+    parser.add_argument("--patience", type=int, default=10, help="Early-stopping patience.")
+    parser.add_argument(
+        "--validation-split",
+        type=float,
+        default=0.2,
+        help="Validation split passed to Keras.",
+    )
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=5e-4,
+        help="AdamW learning rate.",
+    )
+    parser.add_argument(
+        "--gpu-index",
+        type=int,
+        help="Optional GPU index to expose. If omitted, TensorFlow uses its default device selection.",
+    )
+    return parser.parse_args()
 
-def main():
-    # ---------------------------------------------------------------------------
-    # Feature subsets and their short names
-    # ---------------------------------------------------------------------------
-    FEATURE_SETS = [
-        ["Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment",
-        "Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "avg_knn", "Ct", "Cs", "Cp", "tp1_t", "tp1_s", "tp1_p"],
-        # ---------------------------------------------------------------
-        ["tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment",
-        "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "tp1_t", "tp1_s", "tp1_p"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "avg_knn", "tp1_t", "tp1_s", "tp1_p"],
-        # ---------------------------------------------------------------
-        ["Ct", "Cs", "Cp"],
-        ["num_nodes", "Ct", "Cs", "Cp"],
-        ["num_nodes", "avg_degree", "Ct", "Cs", "Cp"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "Ct", "Cs", "Cp"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "Ct", "Cs", "Cp"],
-        ["num_nodes", "avg_degree", "normalized_second_moment", "min_k", "max_k",
-        "avg_knn", "Ct", "Cs", "Cp"],
-    ]
 
-    SET_NAMES = [
-        "Ci_TPi", "n_Ci_TPi", "n_k_Ci_TPi", "n_k_k2_Ci_TPi",
-        "n_k_k2_kmin_kmax_Ci_TPi", "n_k_k2_kmin_kmax_knn_Ci_TPi",
-        "TPi", "n_TPi", "n_k_TPi", "n_k_k2_TPi",
-        "n_k_k2_kmin_kmax_TPi", "n_k_k2_kmin_kmax_knn_TPi",
-        "Ci", "n_Ci", "n_k_Ci", "n_k_k2_Ci",
-        "n_k_k2_kmin_kmax_Ci", "n_k_k2_kmin_kmax_knn_Ci",
-    ]
-    assert len(FEATURE_SETS) == len(SET_NAMES)
+def main() -> None:
+    args = parse_args()
+    configure_gpu(args.gpu_index)
 
-    # ---------------------------------------------------------------------------
-    # PATHS
-    # ---------------------------------------------------------------------------
-    OUT_DIR = pathlib.Path("models_and_outputs_regression")
-    OUT_DIR.mkdir(exist_ok=True)
-    CSV_PATH = OUT_DIR / "results_regression_5runs.csv"
-    MODEL_TEMPLATE = "regression_columns_{name}"
+    data = pd.read_csv(args.data)
+    labels = data["dim"].astype(np.float32).to_numpy()
 
-    # ---------------------------------------------------------------------------
-    # DATA
-    # ---------------------------------------------------------------------------
-    DATA   = pd.read_csv("../data/data_for_training_new_04_04_25.csv")
-    Y = DATA["dim"].astype(np.float32).to_numpy()  
+    output_dir = args.output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = output_dir / "results_regression_5runs.csv"
+    model_template = "regression_columns_{name}"
+    records: list[dict] = []
 
-    # ---------------------------------------------------------------------------
-    # RECORDS
-    # ---------------------------------------------------------------------------
-    records = []
-
-    # ---------------------------------------------------------------------------
-    # TRAINING LOOP
-    # ---------------------------------------------------------------------------
-    HIDDEN = [
-        32, 64, 64, 128, 256, 512, 1024, 1024, 512,
-        256, 128, 64, 64, 64, 32, 32, 16, 16, 16, 8, 8,
-    ]
-
-    for feat_cols, short_name in zip(FEATURE_SETS, SET_NAMES):
-        print(f"\n=== Feature set: {short_name} ({len(feat_cols)} cols) ===")
-
-        X_raw = DATA[feat_cols].to_numpy(dtype=np.float32)
-        scaler = StandardScaler().fit(X_raw)
-        X_all  = scaler.transform(X_raw)
+    for feature_columns, short_name in zip(FEATURE_SETS, SET_NAMES):
+        feature_matrix = data[feature_columns].to_numpy(dtype=np.float32)
+        scaler = StandardScaler().fit(feature_matrix)
+        scaled_features = scaler.transform(feature_matrix)
 
         best_val_loss = np.inf
-        best_model   = None
-        best_seed    = None
+        best_model = None
+        best_seed = None
 
-        for run_idx in range(5):
+        for run_idx in range(args.runs):
             seed = 42 + run_idx
             set_global_seed(seed)
 
             model = build_plain_mlp(
-                input_dim=len(feat_cols),
-                hidden_layer_sizes=HIDDEN,
+                input_dim=len(feature_columns),
+                hidden_layer_sizes=HIDDEN_LAYER_SIZES,
                 output_dim=1,
-                final_activation="linear",  # for regression
                 dropout_rate=0.0,
+                final_activation="linear",
             )
             model.compile(
-                optimizer=keras.optimizers.AdamW(learning_rate=5e-4),
-                loss="mean_squared_error",                    # regression loss
-                metrics=[keras.metrics.MeanAbsoluteError()]
+                optimizer=keras.optimizers.AdamW(learning_rate=args.learning_rate),
+                loss="mean_squared_error",
+                metrics=[keras.metrics.MeanAbsoluteError()],
             )
 
-            cb = EarlyStopping(patience=10, monitor="val_loss",
-                            restore_best_weights=True, verbose=0)
+            early_stopping = EarlyStopping(
+                monitor="val_loss",
+                patience=args.patience,
+                restore_best_weights=True,
+                verbose=0,
+            )
 
-            tic  = time.monotonic()
-            hist = model.fit(
-                X_all, Y,
-                validation_split=0.2,
-                epochs=200,
-                batch_size=64,
-                callbacks=[cb],
+            start_time = time.monotonic()
+            history = model.fit(
+                scaled_features,
+                labels,
+                validation_split=args.validation_split,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                callbacks=[early_stopping],
                 verbose=2,
             )
-            toc = time.monotonic()
+            elapsed = time.monotonic() - start_time
 
-            val_loss  = hist.history["val_loss"][-1]
-            val_mae   = hist.history["val_mean_absolute_error"][-1]
-            n_epochs  = len(hist.history["loss"])
-
-            print(f"  run {run_idx+1}/5 | "
-                f"val_loss={val_loss:.4f}  val_mae={val_mae:.4f}  "
-                f"epochs={n_epochs}  time={toc-tic:.1f}s")
-
-            records.append({
-                "feature_set": short_name,
-                "run": run_idx + 1,
-                "val_loss": val_loss,
-                "val_mae":  val_mae,
-                "epochs": n_epochs,
-                "time_sec": toc - tic,
-            })
+            val_loss = float(history.history["val_loss"][-1])
+            val_mae = float(history.history["val_mean_absolute_error"][-1])
+            epochs_run = len(history.history["loss"])
+            records.append(
+                {
+                    "feature_set": short_name,
+                    "run": run_idx + 1,
+                    "val_loss": val_loss,
+                    "val_mae": val_mae,
+                    "epochs": epochs_run,
+                    "time_sec": elapsed,
+                }
+            )
 
             if val_loss < best_val_loss:
-                best_val_loss, best_model, best_seed = val_loss, model, seed
+                best_val_loss = val_loss
+                best_model = model
+                best_seed = seed
 
-        # save the single best model
-        keras_path = OUT_DIR / f"{MODEL_TEMPLATE.format(name=short_name)}.keras"
-        h5_path    = OUT_DIR / f"{MODEL_TEMPLATE.format(name=short_name)}.h5"
-
+        keras_path = output_dir / f"{model_template.format(name=short_name)}.keras"
+        h5_path = output_dir / f"{model_template.format(name=short_name)}.h5"
         best_model.save(keras_path, include_optimizer=False)
-        best_model.save(h5_path, include_optimizer=False, save_format="h5")
+        best_model.save(h5_path, include_optimizer=False)
 
-        with open(keras_path.with_suffix(".scaler.json"), "w") as f:
-            json.dump({"mean": scaler.mean_.tolist(),
+        with keras_path.with_suffix(".scaler.json").open("w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "mean": scaler.mean_.tolist(),
                     "scale": scaler.scale_.tolist(),
-                    "features": feat_cols}, f)
-            
-        # ---- write features next to the model ------------------------
-        with open(keras_path.with_suffix(".features.json"), "w") as f:
-            json.dump({"features": feat_cols}, f)
+                    "features": feature_columns,
+                },
+                handle,
+            )
+        with keras_path.with_suffix(".features.json").open("w", encoding="utf-8") as handle:
+            json.dump({"features": feature_columns}, handle)
 
-        print(f" → best val_acc={best_val_loss:.3f} (seed={best_seed}) — saved.")
+        print(f"Saved {short_name} (best seed={best_seed}, val_loss={best_val_loss:.3f})")
 
-    # ---------------------------------------------------------------------------
-    # Write CSV
-    # ---------------------------------------------------------------------------
-    pd.DataFrame.from_records(records).to_csv(CSV_PATH, index=False)
-    print("Results written to", CSV_PATH)
+    pd.DataFrame.from_records(records).to_csv(csv_path, index=False)
+    print(f"Wrote summary metrics to {csv_path}")
+
 
 if __name__ == "__main__":
     main()

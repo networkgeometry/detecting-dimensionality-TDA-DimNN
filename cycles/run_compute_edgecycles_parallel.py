@@ -1,138 +1,136 @@
+from __future__ import annotations
+
 import argparse
-import os
 import textwrap
-from tqdm import tqdm
-import glob
-import random
-import subprocess
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+import tempfile
+
+from tqdm import tqdm
+
+from tda_code.pipeline_utils import (
+    CYCLE_STATS_COLUMNS,
+    CYCLES_SOURCE,
+    DEFAULT_BUILD_DIR,
+    compile_cycles_binary,
+    read_cycle_stats,
+    run_cycles_binary,
+)
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description=textwrap.dedent("""
-            Compute cycles' statistics (triangles, squares, pentagons)
-        """)
+        description=textwrap.dedent(
+            """
+            Compute cycle statistics (triangles, squares, pentagons) for many edge lists in parallel.
+            """
+        ),
     )
-    parser.add_argument('-i', '--input', type=str, required=True,
-                        help="Input folder")
-    parser.add_argument("-c", "--cycles", type=str, required=False,
-                        default=f"{os.path.abspath(os.getcwd())}/scripts/compute_edgecycles.for",
-                        help="Path to cyclesmap script (source file, to compile)")
-    parser.add_argument('-r', '--rewrite', action='store_true',
-                        help="Whether to rewrite the nodes' indexes to int")
-    parser.add_argument('-p', '--parallelism', type=int, required=False, default=16,
-                        help="Number of parallel workers to use.")
+    parser.add_argument("-i", "--input-dir", type=Path, required=True, help="Input folder.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Directory for .stats, .stats_all, and .edge_cycles outputs. Defaults to the input folder.",
+    )
+    parser.add_argument(
+        "--pattern",
+        type=str,
+        default="*.edge",
+        help="Glob used to select edge-list files inside the input folder.",
+    )
+    parser.add_argument(
+        "-c",
+        "--cycles-source",
+        type=Path,
+        default=CYCLES_SOURCE,
+        help="Path to cycles/compute_edgecycles.for.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=DEFAULT_BUILD_DIR,
+        help="Directory used for the compiled cycle-extraction binary.",
+    )
+    parser.add_argument(
+        "-r",
+        "--rewrite",
+        action="store_true",
+        help="Rewrite node labels by stripping the leading character from each token before processing.",
+    )
+    parser.add_argument(
+        "-p",
+        "--parallelism",
+        type=int,
+        default=16,
+        help="Number of worker processes to use.",
+    )
     return parser.parse_args()
 
 
-def compile_cycles_script(cycles_path) -> str:
-    """
-    Compile the Fortran script once. 
-    Return the path to the compiled binary.
-    """
-    # Instead of random, you might want a stable name for the binary 
-    # (so you don't compile multiple times while debugging).
-    binary_filename = os.path.splitext(cycles_path)[0] + '_compiled'
-    
-    compile_command = ["gfortran", "-O3", cycles_path, "-o", binary_filename]
-    subprocess.run(compile_command, check=True)
-    return binary_filename
-
-
-def rewrite_edgelist(path, suffix='_fixed') -> str:
-    """
-    Rewrite the edge list with stripped node labels (remove '#', etc.).
-    Return the new file's path.
-    """
-    new_edgelist_path = path + suffix
-    with open(path, 'r') as f_in, open(new_edgelist_path, 'w') as f_out:
-        for line in f_in:
-            # Skip lines with '#' in them
-            if '#' in line:
+def rewrite_edgelist(source_path: Path, destination_path: Path) -> None:
+    with source_path.open("r", encoding="utf-8") as source, destination_path.open(
+        "w", encoding="utf-8"
+    ) as destination:
+        for line in source:
+            if "#" in line:
                 continue
-            # Example rewrite: remove leading char (like 'v1' -> '1')
-            edge = [v[1:] for v in line.split()]
-            edge = ' '.join(edge)
-            f_out.write(edge + '\n')
-    return new_edgelist_path
+            rewritten = " ".join(token[1:] for token in line.split())
+            destination.write(f"{rewritten}\n")
 
-def process_file(edge_file: str, rewrite: bool, input_folder: str,
-                 cycles_binary: str, header: list):
-    """
-    Rewrite an edge file (if requested), run the binary, 
-    and compute stats for a single .edge file.
-    """
-    base_filename = os.path.basename(edge_file)
-    # if rewrite:
-        # new_file = rewrite_edgelist(edge_file)
-    # else:
-    new_file = edge_file
 
-    # We'll run the binary with subprocess to avoid race conditions in `cd`.
-    # Just pass `cwd=input_folder`.
-    # Then all outputs & stats will be written to input_folder.
-    run_args = [
-        f"./{os.path.basename(cycles_binary)}",      # binary in input_folder
-        os.path.basename(new_file),                  # e.g. myfile.edge or myfile.edge_fixed
-        f"{base_filename}.stats",                    # stats output
-        "/home/rjankow/output.deg",                  # deg file (example usage)
-        f"{base_filename}.edge_cycles"               # cycles output
-    ]
+def process_file(
+    edge_file: Path,
+    output_dir: Path,
+    rewrite: bool,
+    cycles_binary: Path,
+) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stats_path = output_dir / f"{edge_file.name}.stats"
+    stats_all_path = output_dir / f"{edge_file.name}.stats_all"
+    cycles_path = output_dir / f"{edge_file.name}.edge_cycles"
 
-    subprocess.run(
-        run_args,
-        cwd=input_folder, 
-        check=True
-    )
+    with tempfile.TemporaryDirectory(prefix="cycles-runner-") as temp_dir:
+        temp_dir_path = Path(temp_dir)
+        degree_path = temp_dir_path / f"{edge_file.stem}.deg"
+        edge_input = edge_file
+        if rewrite:
+            edge_input = temp_dir_path / edge_file.name
+            rewrite_edgelist(edge_file, edge_input)
 
-    # Post-process: read stats, write to .stats_all
-    stats_path = os.path.join(input_folder, f"{base_filename}.stats")
-    out_path = os.path.join(input_folder, f"{base_filename}.stats_all")
-    with open(stats_path, "r") as f_in, open(out_path, "w") as f_out:
-        stats_line = f_in.readline().strip()
-        stats = [s.strip() for s in stats_line.split(",")]
-        f_out.write(';'.join(header) + '\n')
-        f_out.write(';'.join(stats) + '\n')
+        run_cycles_binary(
+            edge_path=edge_input,
+            stats_path=stats_path,
+            cycles_path=cycles_path,
+            degree_path=degree_path,
+            cycles_binary=cycles_binary,
+        )
 
-def main():
+    stats_frame = read_cycle_stats(stats_path)
+    with stats_all_path.open("w", encoding="utf-8") as handle:
+        handle.write(";".join(CYCLE_STATS_COLUMNS) + "\n")
+        handle.write(";".join(str(stats_frame[column].iloc[0]) for column in CYCLE_STATS_COLUMNS) + "\n")
+    return cycles_path
+
+
+def main() -> None:
     args = parse_args()
-    
-    input_folder = os.path.abspath(args.input)
-    
-    # Compile the cycles script once
-    cycles_binary = compile_cycles_script(os.path.abspath(args.cycles))
+    input_dir = args.input_dir.resolve()
+    output_dir = args.output_dir.resolve() if args.output_dir else input_dir
+    edge_files = sorted(path for path in input_dir.glob(args.pattern) if path.is_file())
+    if not edge_files:
+        raise FileNotFoundError(f"No files matched {args.pattern!r} inside {input_dir}")
 
-    # Copy the binary to input_folder so it can be run from there
-    copy_command = ["cp", cycles_binary, input_folder]
-    subprocess.run(copy_command, check=True)
+    cycles_binary = compile_cycles_binary(args.cycles_source, args.build_dir)
 
-    # Gather all .edge files
-    edge_files = glob.glob(os.path.join(input_folder, "*.edge"))
-
-    # Header to write in .stats_all
-    header = ["triangles", "squares", "pentagons",
-              "n_triangles", "n_squares", "n_pentagons"]
-
-    # Run in parallel using ProcessPoolExecutor
     with ProcessPoolExecutor(max_workers=args.parallelism) as executor:
-        futures = []
-        for file in edge_files:
-            futures.append(
-                executor.submit(
-                    process_file,
-                    edge_file=file,
-                    rewrite=args.rewrite,
-                    input_folder=input_folder,
-                    cycles_binary=cycles_binary,
-                    header=header
-                )
-            )
-        
-        # Use tqdm to track progress
-        for _ in tqdm(futures, total=len(futures), desc="Processing files"):
-            _.result()  # raises any exception occurred in the worker
+        futures = [
+            executor.submit(process_file, edge_file, output_dir, args.rewrite, cycles_binary)
+            for edge_file in edge_files
+        ]
+        for future in tqdm(futures, total=len(futures), desc="Computing cycle statistics"):
+            future.result()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

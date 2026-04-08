@@ -1,37 +1,144 @@
-import os
-import sys
-from yaml import safe_load
+from __future__ import annotations
+
+import argparse
 import itertools
-from tqdm import tqdm
+import os
+import subprocess
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+
+from tqdm import tqdm
+from yaml import safe_load
+
+from tda_code.pipeline_utils import DEFAULT_BUILD_DIR, REPO_ROOT
 
 
-def run_command(params, output_folder, i):
-    n, g, k, b, d = params
-    command = f'./genSD -b {d*b} -d {d} -n {n} -k {k} -g {g} -o {output_folder}/net_N{n}_k{k}_gamma{g}_beta{b}_dim{d}_i{i}'
-    os.system(command)
-    return (n, g, k, b, d)
+SD_SOURCE = REPO_ROOT / "SD-model" / "src" / "generatingSD_unix.cpp"
 
-if __name__ == '__main__':
-    config = safe_load(open(sys.argv[1], "r"))
-    output_folder = sys.argv[2]
-    os.makedirs(output_folder, exist_ok=True)
 
-    os.system('g++ -O3 -std=c++17 -lboost_system -lboost_math_c99 SD-model/src/generatingSD_unix.cpp -o genSD')
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate synthetic S^D networks from a YAML configuration file."
+    )
+    parser.add_argument("config", type=Path, help="Path to the YAML config file.")
+    parser.add_argument("output_dir", type=Path, help="Directory where generated networks will be written.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(32, os.cpu_count() or 1),
+        help="Number of worker processes to use.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=Path,
+        default=DEFAULT_BUILD_DIR,
+        help="Directory used for the compiled genSD binary.",
+    )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        help="Optional path to an existing genSD binary. If omitted, one is compiled automatically.",
+    )
+    parser.add_argument(
+        "--replica-offset",
+        type=int,
+        default=50,
+        help="Offset applied to the replica index in output filenames. Defaults to the legacy value 50.",
+    )
+    return parser.parse_args()
 
-    params = list(itertools.product(*[config['size'], config['gamma'], config['kmean'], config['beta'], config['dimension']]))
-    progress_bar = tqdm(total=len(params) * config['ntimes'])
 
-    with ProcessPoolExecutor(max_workers=32) as executor:
+def compile_generator_binary(build_dir: Path) -> Path:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    binary_path = build_dir / "genSD"
+    if binary_path.exists() and binary_path.stat().st_mtime >= SD_SOURCE.stat().st_mtime:
+        return binary_path
+
+    subprocess.run(
+        [
+            "g++",
+            "-O3",
+            "-std=c++17",
+            str(SD_SOURCE),
+            "-lboost_system",
+            "-lboost_math_c99",
+            "-o",
+            str(binary_path),
+        ],
+        check=True,
+    )
+    return binary_path
+
+
+def run_generator(binary_path: Path, output_dir: Path, replica_index: int, params: tuple) -> tuple:
+    size, gamma, kmean, beta, dimension = params
+    output_prefix = (
+        output_dir
+        / f"net_N{size}_k{kmean}_gamma{gamma}_beta{beta}_dim{dimension}_i{replica_index}"
+    )
+    subprocess.run(
+        [
+            str(binary_path),
+            "-b",
+            str(dimension * beta),
+            "-d",
+            str(dimension),
+            "-n",
+            str(size),
+            "-k",
+            str(kmean),
+            "-g",
+            str(gamma),
+            "-o",
+            str(output_prefix),
+        ],
+        check=True,
+    )
+    return size, gamma, kmean, beta, dimension
+
+
+def main() -> None:
+    args = parse_args()
+    config = safe_load(args.config.read_text(encoding="utf-8"))
+    output_dir = args.output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    binary_path = args.binary.resolve() if args.binary else compile_generator_binary(args.build_dir.resolve())
+    parameter_grid = list(
+        itertools.product(
+            config["size"],
+            config["gamma"],
+            config["kmean"],
+            config["beta"],
+            config["dimension"],
+        )
+    )
+
+    progress = tqdm(total=len(parameter_grid) * config["ntimes"], desc="Generating synthetic networks")
+    with ProcessPoolExecutor(max_workers=args.workers) as executor:
         futures = []
-        for i in range(config['ntimes']):
-            for param_set in params:
-                futures.append(executor.submit(run_command, param_set, output_folder, i+50))
+        for replica in range(config["ntimes"]):
+            replica_index = replica + args.replica_offset
+            for params in parameter_grid:
+                futures.append(
+                    executor.submit(run_generator, binary_path, output_dir, replica_index, params)
+                )
 
         for future in as_completed(futures):
-            result = future.result()
-            n, g, k, b, d = result
-            progress_bar.update()
-            progress_bar.set_postfix({'n': n, 'gamma': g, 'kmean': k, 'beta': b, 'dimension': d})
+            size, gamma, kmean, beta, dimension = future.result()
+            progress.update()
+            progress.set_postfix(
+                {
+                    "n": size,
+                    "gamma": gamma,
+                    "kmean": kmean,
+                    "beta": beta,
+                    "dimension": dimension,
+                }
+            )
 
-    progress_bar.close()
+    progress.close()
+
+
+if __name__ == "__main__":
+    main()

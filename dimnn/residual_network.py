@@ -1,6 +1,6 @@
-import tensorflow as tf
 from tensorflow.keras.layers import Input, Dense, Add, Activation, Dropout
 from tensorflow.keras.models import Model
+
 
 def residual_block(x, units, activation='relu', dropout_rate=0.0):
     """
@@ -68,3 +68,23 @@ def build_residual_mlp(input_dim, hidden_layer_sizes, output_dim,
     # Create and compile the model.
     model = Model(inputs=inputs, outputs=outputs)
     return model
+
+
+def build_plain_mlp(
+    input_dim,
+    hidden_layer_sizes,
+    output_dim,
+    dropout_rate=0.0,
+    activation='relu',
+    final_activation='softmax',
+):
+    inputs = Input(shape=(input_dim,))
+    x = inputs
+
+    for index, width in enumerate(hidden_layer_sizes):
+        x = Dense(width, activation=activation, name=f"dense_{index}")(x)
+        if dropout_rate > 0.0:
+            x = Dropout(dropout_rate, name=f"drop_{index}")(x)
+
+    outputs = Dense(output_dim, activation=final_activation, name="logits")(x)
+    return Model(inputs=inputs, outputs=outputs, name="plain_mlp")
