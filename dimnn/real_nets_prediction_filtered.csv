@@ -1,0 +1,54 @@
+name,y_pred_clf,y_reg,y_reg_round
+Binary_interactomes_various species_2012_E_coli_K12_cocomp_hq,1,1.0500698,1
+Binary_interactomes_various species_2012_H_sapiens_human_binary_lc,1,1.7615702,2
+Binary_interactomes_various species_2012_M_musculus_mouse_binary_hq,1,2.6163266,3
+Binary_interactomes_various species_2012_M_musculus_mouse_binary_ht,1,1.6161528,2
+Binary_interactomes_various species_2012_M_musculus_mouse_cocomp_hq,4,2.955708,3
+C_elegans_interactomes_2009_BPmaps_scaffold,1,1.1598389,1
+C_elegans_interactomes_2009_Genetic,5,5.207854,5
+C_elegans_interactomes_2009_WI-2004,1,0.99682504,1
+C_elegans_interactomes_2009_WI-2007,1,0.9828433,1
+C_elegans_interactomes_2009_WI8,1,1.1876986,1
+C_elegans_posterior_nervous_system_Worm_c_elegans_neural_male_1,2,2.8992887,3
+Ito_core_yeast_interactome_2001_Ito-core,1,0.9830886,1
+Malaria_var_DBLa_HVR_networks_HVR_networks_5,6,5.208803,5
+Malaria_var_DBLa_HVR_networks_HVR_networks_6,2,1.9712403,2
+Reguly_yeast_interactome_2006_LC-multiple,2,1.9911966,2
+Software_function-callgraphs_2002_AbiWord_v1_0_2,1,1.0922245,1
+Software_function-callgraphs_2002_VTK_v4_0,1,0.98603207,1
+Uetz_screen_yeast_interactome_2000_Uetz-screen,1,10.184824,10
+US_airport_network_top_500_2002_US_airport_network_top_500_2002,1,0.9957076,1
+Yu_yeast_interactomes_2008_CCSB-YI1,1,1.1703777,1
+Yu_yeast_interactomes_2008_Y2H-union,1,5.3581114,5
+57574842bd3e93b53c695559,1,1.3772177,1
+57574842bd3e93b53c695558,1,0.9737683,1
+57574842bd3e93b53c695556,1,1.180812,1
+595b1442549f067e0263b520,1,9.773016,10
+58869b22a411221d0e7c6788,1,0.95367664,1
+57f1e9918cf714f319c390a8,1,1.3654685,1
+595b15bd549f067e0263b527,2,1.6397662,2
+595b15bd549f067e0263b526,1,1.4486609,1
+595b15bd549f067e0263b525,2,1.649862,2
+595b15bd549f067e0263b524,3,3.4412534,3
+575aa410bd3e93b53c69562a,4,3.4368315,3
+575aa410bd3e93b53c695629,5,4.95557,5
+58866954a411221d0e7c6781,1,0.98157597,1
+588f9554a411221d0e7c679b,1,1.050487,1
+595b1429549f067e0263b51a,10,8.787284,9
+595b1429549f067e0263b518,1,9.630485,10
+595b1429549f067e0263b516,1,9.584584,10
+595b1429549f067e0263b514,10,9.428162,9
+595b1429549f067e0263b513,10,9.795967,10
+595b1429549f067e0263b511,10,9.35931,9
+56a85c8e26855e083a2f7954,9,8.530433,9
+58b0173aa411221d0e7c680c,1,1.2757761,1
+59a5da04549f067e0266d625,3,2.923416,3
+58866954a411221d0e7c6780,1,0.9696792,1
+Jazz-CA,2,2.0391319,2
+Human2-C,2,3.0064204,3
+Cargoships,5,3.0077362,3
+Email-Eu-core_GCC,2,1.9771905,2
+Human-M,3,2.8142657,3
+moreno_names_names,5,5.140469,5
+Friends-ON,7,5.976396,6
+moreno_health_health,10,9.1622505,9
